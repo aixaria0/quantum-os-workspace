@@ -38,7 +38,7 @@ export default defineConfig({
     __APP_BUILD__: JSON.stringify(build),
   },
   plugins: [basicSsl({ name: "quantum-os-dev" })],
-  base: "/quantum-os/",   // GitHub Pages repo subpath
+  base: "/quantum-os-workspace/",   // GitHub Pages repo subpath
   build: {
     outDir: "dist",
     target: "es2022",
