@@ -1,0 +1,126 @@
+name: QOS #601 source-pinned disposable acceptance
+
+# Dedicated user-owned qualification branch only. No default-branch or Pages trigger.
+on:
+  push:
+    branches: ["aria/601-pinned-acceptance-20261226"]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      QOS_SOURCE_SHA: 660f35a8a5d7fe682f29bddc52ee3e5e96925e3b
+      RHOLO_SOURCE_SHA: 0f14a7e9d01f0b18da98bb2b44a30f2e254dbf07
+    steps:
+      - name: Checkout this QA candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: qa-owner
+          persist-credentials: false
+      - name: Checkout exact upstream QOS source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rhovision-org/quantum-os
+          ref: ${{ env.QOS_SOURCE_SHA }}
+          path: upstream-qos
+          persist-credentials: false
+      - name: Checkout exact reviewed Rholo source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rhovision-org/rholo
+          ref: ${{ env.RHOLO_SOURCE_SHA }}
+          path: upstream-rholo
+          persist-credentials: false
+      - name: Verify source pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream-qos rev-parse HEAD)" = "$QOS_SOURCE_SHA"
+          test "$(git -C upstream-rholo rev-parse HEAD)" = "$RHOLO_SOURCE_SHA"
+      - name: Build release rnode with locked dependencies
+        shell: bash
+        working-directory: upstream-rholo
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add --toolchain 1.95.0 x86_64-unknown-linux-musl
+          sudo tools/ci-apt-install.sh protobuf-compiler libprotobuf-dev musl-tools
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p rchain-node --bin rnode
+          binary="$(realpath target/x86_64-unknown-linux-musl/release/rnode)"
+          "$binary" --version | tee "$RUNNER_TEMP/qos601-rnode-version.txt"
+          grep -F "$RHOLO_SOURCE_SHA" "$RUNNER_TEMP/qos601-rnode-version.txt"
+          digest="$(sha256sum "$binary" | cut -d' ' -f1)"
+          printf 'RNODE=%s\nRHOLO_BINARY_SHA256=%s\n' "$binary" "$digest" >> "$GITHUB_ENV"
+      - name: Rust WASM toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - name: Node 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Harness source validation
+        working-directory: upstream-qos
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p test_qos_devnet.py -v
+          node --check "$GITHUB_WORKSPACE/qa-owner/tools/qa/qos601-pinned-settlement.mjs"
+      - name: Install Playwright Chromium
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/qos601-playwright" --no-save --no-package-lock playwright@1.65.1
+          "$RUNNER_TEMP/qos601-playwright/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Source-pinned local QOS and normal settled-result witness
+        working-directory: upstream-qos
+        shell: bash
+        env:
+          QOS_RUN_DIR: ${{ runner.temp }}/qos601-pinned
+          QOS_CHECKOUT: ${{ github.workspace }}/upstream-qos
+          QOS601_EVIDENCE_FILE: ${{ runner.temp }}/qos601-pinned-settlement.json
+        run: |
+          set -euo pipefail
+          umask 077
+          test ! -e "$QOS_RUN_DIR"
+          test ! -L "$QOS_RUN_DIR"
+          start="$RUNNER_TEMP/qos601-pinned-start.txt"
+          trap 'bash scripts/localnet/qos-devnet.sh down || true; rm -f "$start"' EXIT
+          bash scripts/localnet/qos-devnet.sh up --no-ai > "$start"
+          bash scripts/localnet/qos-devnet.sh status > "$RUNNER_TEMP/qos601-pinned-status.txt"
+          grep -q 'node: pid=.*alive=True' "$RUNNER_TEMP/qos601-pinned-status.txt"
+          grep -q 'signaling_health=True' "$RUNNER_TEMP/qos601-pinned-status.txt"
+          grep -q 'agent: pid=.*alive=True' "$RUNNER_TEMP/qos601-pinned-status.txt"
+          node scripts/qos-cli/signal-smoke.mjs
+          node "$GITHUB_WORKSPACE/qa-owner/tools/qa/qos601-pinned-settlement.mjs"
+          BROWSER_URL="$(python3 -c 'from pathlib import Path; import os; lines=Path(os.environ["RUNNER_TEMP"]).joinpath("qos601-pinned-start.txt").read_text().splitlines(); print(next((x.removeprefix("Browser: ") for x in lines if x.startswith("Browser: ")), ""))')"
+          case "$BROWSER_URL" in
+            https://127.0.0.1:5173/quantum-os/\#room=*) ;;
+            *) echo "refusing unexpected browser origin" >&2; exit 1 ;;
+          esac
+          QOS_BROWSER_URL="$BROWSER_URL" QOS_PLAYWRIGHT_MODULE="$RUNNER_TEMP/qos601-playwright/node_modules/playwright/index.mjs" node scripts/localnet/qos-browser-smoke.mjs
+          rm -f "$start"
+          bash scripts/localnet/qos-devnet.sh down
+          bash scripts/localnet/qos-devnet.sh status | grep -q STOPPED
+          trap - EXIT
+          cd "$RUNNER_TEMP"
+          sha256sum qos601-rnode-version.txt qos601-pinned-status.txt qos601-pinned-settlement.json > qos601-pinned.SHA256SUMS
+      - name: Upload sanitized evidence only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: qos601-pinned-disposable-evidence
+          path: |
+            ${{ runner.temp }}/qos601-rnode-version.txt
+            ${{ runner.temp }}/qos601-pinned-status.txt
+            ${{ runner.temp }}/qos601-pinned-settlement.json
+            ${{ runner.temp }}/qos601-pinned.SHA256SUMS
+          if-no-files-found: ignore
